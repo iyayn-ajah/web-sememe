@@ -1,93 +1,140 @@
 const express = require('express');
 const fileUpload = require('express-fileupload');
-const axios = require('axios');
-const mime = require('mime-types');
+const sharp = require('sharp');
 
 const app = express();
-const port = 3000;
-const githubToken = "YOUR GITHUB TOKEN"; // https://github.com/settings/tokens
-const owner = 'YOUR USERNAM'; // GitHub username
-const repo = 'YOUR REPO'; // Repository name
-const branch = 'main';
+const port = process.env.PORT || 3000;
 
+function escapeXml(text) {
+  return text.replace(/[<>&'"]/g, (char) => {
+    const entities = {
+      '<': '&lt;',
+      '>': '&gt;',
+      '&': '&amp;',
+      "'": '&apos;',
+      '"': '&quot;',
+    };
+    return entities[char];
+  });
+}
 
-app.use(fileUpload());
-app.use(express.urlencoded({ extended: true })); // Penting untuk menguraikan body dari form HTML
+async function memegen(buffer, topString = '', bottomString = '') {
+  if (!Buffer.isBuffer(buffer)) {
+    throw new TypeError('buffer harus berupa Node.js Buffer');
+  }
+
+  const image = sharp(buffer, { animated: true });
+  const metadata = await image.metadata();
+
+  const width = metadata.width;
+  const height = metadata.pageHeight || metadata.height;
+
+  if (!width || !height) {
+    throw new Error('Ukuran gambar tidak dapat dibaca');
+  }
+
+  const fontSize = Math.max(12, Math.floor(height / 7.5));
+  const outlineWidth = Math.max(1, Math.floor(fontSize / 20));
+  const margin = 10;
+
+  const makeText = (text, y) => {
+    const content = escapeXml(String(text).toUpperCase());
+    if (!content) return '';
+
+    return `
+      <text
+        x="${width / 2}"
+        y="${y}"
+        text-anchor="middle"
+        dominant-baseline="hanging"
+        font-family="Impact, 'Arial Narrow', sans-serif"
+        font-size="${fontSize}px"
+        font-weight="900"
+        textLength="${width - margin * 2}"
+        lengthAdjust="spacingAndGlyphs"
+        fill="white"
+        stroke="black"
+        stroke-width="${outlineWidth * 2}"
+        stroke-linejoin="round"
+        paint-order="stroke fill"
+      >${content}</text>`;
+  };
+
+  const svg = Buffer.from(`
+    <svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">
+      ${makeText(topString, 8)}
+      ${makeText(bottomString, height - fontSize - height * 0.07)}
+    </svg>
+  `);
+
+  const result = image.composite([{ input: svg }]);
+
+  if (metadata.format === 'gif') {
+    return result.gif({ loop: 0 }).toBuffer();
+  }
+
+  return result.jpeg().toBuffer();
+}
+
+app.use(fileUpload({
+  limits: { fileSize: 10 * 1024 * 1024 },
+  abortOnLimit: true,
+  responseOnLimit: 'Ukuran file maksimal 10 MB.',
+}));
+app.use(express.urlencoded({ extended: true }));
 
 app.get('/', (req, res) => {
-    res.sendFile(__dirname + '/index.html');
+  res.sendFile(__dirname + '/index.html');
 });
 
 app.post('/upload', async (req, res) => {
-    const { text1, text2 } = req.body; // Menggunakan destructuring untuk mengambil text1 dan text2
+  const uploadedFile = req.files && req.files.file;
+  if (!uploadedFile || Array.isArray(uploadedFile)) {
+    return res.status(400).send('Silakan pilih satu gambar untuk membuat meme.');
+  }
 
-    if (!req.files || Object.keys(req.files).length === 0) {
-        return res.status(400).send('Tidak ada file yang diunggah.');
-    }
+  const text1 = req.body.text1 || '';
+  const text2 = req.body.text2 || '';
+  if (!text1.trim() && !text2.trim()) {
+    return res.status(400).send('Isi setidaknya salah satu teks atas atau bawah.');
+  }
 
-    const uploadedFile = req.files.file;
-    const mimeType = mime.lookup(uploadedFile.name);
+  try {
+    const output = await memegen(uploadedFile.data, text1, text2);
+    const metadata = await sharp(uploadedFile.data, { animated: true }).metadata();
+    const mimeType = metadata.format === 'gif' ? 'image/gif' : 'image/jpeg';
+    const extension = metadata.format === 'gif' ? 'gif' : 'jpg';
+    const imageData = `data:${mimeType};base64,${output.toString('base64')}`;
 
-    if (!mimeType) {
-        return res.status(400).send('Tipe MIME file tidak dapat ditentukan.');
-    }
-
-    // Nama file unik untuk di GitHub
-    const fileName = `${Date.now()}.${mime.extension(mimeType)}`;
-    // Path di repositori GitHub
-    const githubFilePath = `images/${fileName}`; // Menggunakan folder 'images' di repo GitHub
-    const base64Content = uploadedFile.data.toString('base64'); // Mengonversi buffer langsung ke base64
-
-    try {
-        await axios.put(`https://api.github.com/repos/${owner}/${repo}/contents/${githubFilePath}`, {
-            message: `Upload file ${fileName}`,
-            content: base64Content,
-            branch: branch,
-        }, {
-            headers: {
-                Authorization: `Bearer ${githubToken}`,
-                'Content-Type': 'application/json',
-            },
-        });
-
-        // Pastikan text1 dan text2 tidak undefined atau null, gunakan string kosong jika tidak ada
-        const encodedText1 = encodeURIComponent(text1 || '_');
-        const encodedText2 = encodeURIComponent(text2 || '_');
-
-        // URL langsung ke gambar yang diunggah di GitHub
-        const imageUrl = `https://raw.githubusercontent.com/${owner}/${repo}/${branch}/${githubFilePath}`;
-
-        // URL untuk memegen.link
-        const hasil = `https://api.memegen.link/images/custom/${encodedText1}/${encodedText2}.png?background=${encodeURIComponent(imageUrl)}`;
-
-        res.send(`
-            <!DOCTYPE html>
-            <html lang="id">
-            <head>
-                <meta charset="UTF-8">
-                <meta name="viewport" content="width=device-width, initial-scale=1.0">
-                <title>Berhasil</title>
-                <link href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css" rel="stylesheet">
-            </head>
-            <body class="bg-gray-100 flex items-center justify-center min-h-screen">
-                <div class="bg-white shadow-lg rounded-lg p-8 max-w-md w-full">
-                    <h2 class="text-2xl font-bold text-center text-gray-800 mb-6">Hasil Meme</h2>
-                    <div class="mb-6 text-center">
-                        <img src="${hasil}" alt="Hasil Meme" class="mx-auto max-w-full h-auto rounded-lg shadow-md border-2 border-gray-200">
-                    </div>
-                    <div class="text-center text-gray-700 mb-6">
-                        Ini dia kak hasilnya!
-                    </div>
-                </div>
-            </body>
-            </html>
-        `);
-    } catch (error) {
-        console.error('Error saat mengunggah file ke GitHub:', error.response ? error.response.data : error.message);
-        res.status(500).send('Terjadi kesalahan saat mengunggah file. Silakan coba lagi.');
-    }
+    res.type('html').send(`<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Hasil Meme</title>
+  <link href="https://cdn.jsdelivr.net/npm/tailwindcss@2.2.19/dist/tailwind.min.css" rel="stylesheet">
+</head>
+<body class="bg-gray-100 flex items-center justify-center min-h-screen p-6">
+  <main class="bg-white shadow-lg rounded-lg p-8 max-w-2xl w-full text-center">
+    <h1 class="text-2xl font-bold text-gray-800 mb-6">Hasil Meme</h1>
+    <img src="${imageData}" alt="Hasil meme" class="mx-auto max-w-full h-auto rounded-lg shadow-md border-2 border-gray-200">
+    <p class="text-gray-700 my-6">Ini dia kak hasilnya!</p>
+    <a href="${imageData}" download="meme.${extension}" class="inline-block bg-blue-500 text-white py-2 px-4 rounded hover:bg-blue-600">Unduh meme</a>
+    <a href="/" class="inline-block ml-2 text-blue-600 hover:underline">Buat meme lagi</a>
+  </main>
+</body>
+</html>`);
+  } catch (error) {
+    console.error('Error saat membuat meme:', error.message);
+    res.status(400).send('Gambar tidak dapat diproses. Pastikan file yang diunggah adalah gambar yang valid.');
+  }
 });
 
-app.listen(port, () => {
+if (require.main === module) {
+  app.listen(port, () => {
     console.log(`Server berjalan di http://localhost:${port}`);
-});
+  });
+}
+
+module.exports = app;
+module.exports.memegen = memegen;
