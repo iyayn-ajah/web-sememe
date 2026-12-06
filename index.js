@@ -25,55 +25,59 @@ async function memegen(buffer, topString = '', bottomString = '') {
 
   const image = sharp(buffer, { animated: true });
   const metadata = await image.metadata();
-
   const width = metadata.width;
   const height = metadata.pageHeight || metadata.height;
 
-  if (!width || !height) {
-    throw new Error('Ukuran gambar tidak dapat dibaca');
+  if (!width || !height || !metadata.format) {
+    throw new Error('Ukuran atau format gambar tidak dapat dibaca');
   }
 
-  const fontSize = Math.max(12, Math.floor(height / 7.5));
-  const outlineWidth = Math.max(1, Math.floor(fontSize / 20));
-  const margin = 10;
+  const margin = Math.max(4, Math.floor(Math.min(width, height) * 0.035));
+  const maxTextWidth = Math.max(1, width - margin * 2);
+  const baseFontSize = Math.max(12, Math.floor(height / 7.5));
+  const outlineWidth = Math.max(1, Math.floor(baseFontSize / 20));
 
-  const makeText = (text, y) => {
-    const content = escapeXml(String(text).toUpperCase());
+  const makeText = (text, position) => {
+    const content = escapeXml(String(text).trim().toUpperCase());
     if (!content) return '';
 
-    return `
-      <text
-        x="${width / 2}"
-        y="${y}"
-        text-anchor="middle"
-        dominant-baseline="hanging"
-        font-family="Impact, 'Arial Narrow', sans-serif"
-        font-size="${fontSize}px"
-        font-weight="900"
-        textLength="${width - margin * 2}"
-        lengthAdjust="spacingAndGlyphs"
-        fill="white"
-        stroke="black"
-        stroke-width="${outlineWidth * 2}"
-        stroke-linejoin="round"
-        paint-order="stroke fill"
-      >${content}</text>`;
+    // Shrink long captions to fit instead of stretching every caption to the full image width.
+    const characterCount = Array.from(String(text).trim()).length;
+    const fontSize = Math.max(
+      1,
+      Math.min(baseFontSize, Math.floor(maxTextWidth / Math.max(1, characterCount * 0.68))),
+    );
+    const y = position === 'top' ? margin + fontSize : height - margin;
+
+    return `<text x="${width / 2}" y="${y}" text-anchor="middle"
+      font-family="Impact, Arial Narrow, Arial, sans-serif" font-size="${fontSize}"
+      font-weight="900" fill="#fff" stroke="#000"
+      stroke-width="${Math.max(1, Math.floor(fontSize / 10))}"
+      stroke-linejoin="round" paint-order="stroke fill">${content}</text>`;
   };
 
   const svg = Buffer.from(`
     <svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}">
-      ${makeText(topString, 8)}
-      ${makeText(bottomString, height - fontSize - height * 0.07)}
+      ${makeText(topString, 'top')}
+      ${makeText(bottomString, 'bottom')}
     </svg>
   `);
 
+  // Sharp applies the same overlay to every frame when the input is opened with animated: true.
   const result = image.composite([{ input: svg }]);
+  const animated = (metadata.pages || 1) > 1;
 
   if (metadata.format === 'gif') {
-    return result.gif({ loop: 0 }).toBuffer();
+    return { data: await result.gif({ loop: metadata.loop || 0 }).toBuffer(), format: 'gif' };
   }
 
-  return result.jpeg().toBuffer();
+  if (metadata.format === 'webp' && animated) {
+    return { data: await result.webp({ loop: metadata.loop || 0 }).toBuffer(), format: 'webp' };
+  }
+
+  // Sharp decodes common image formats (JPEG, PNG, WebP, GIF, TIFF, AVIF, etc.).
+  // Keep animated GIF/WebP animation; convert other inputs into a widely supported JPEG.
+  return { data: await result.jpeg({ quality: 90 }).toBuffer(), format: 'jpeg' };
 }
 
 app.use(fileUpload({
@@ -100,11 +104,10 @@ app.post('/upload', async (req, res) => {
   }
 
   try {
-    const output = await memegen(uploadedFile.data, text1, text2);
-    const metadata = await sharp(uploadedFile.data, { animated: true }).metadata();
-    const mimeType = metadata.format === 'gif' ? 'image/gif' : 'image/jpeg';
-    const extension = metadata.format === 'gif' ? 'gif' : 'jpg';
-    const imageData = `data:${mimeType};base64,${output.toString('base64')}`;
+    const { data, format } = await memegen(uploadedFile.data, text1, text2);
+    const mimeType = format === 'gif' ? 'image/gif' : format === 'webp' ? 'image/webp' : 'image/jpeg';
+    const extension = format === 'jpeg' ? 'jpg' : format;
+    const imageData = `data:${mimeType};base64,${data.toString('base64')}`;
 
     res.type('html').send(`<!DOCTYPE html>
 <html lang="id">
@@ -126,7 +129,7 @@ app.post('/upload', async (req, res) => {
 </html>`);
   } catch (error) {
     console.error('Error saat membuat meme:', error.message);
-    res.status(400).send('Gambar tidak dapat diproses. Pastikan file yang diunggah adalah gambar yang valid.');
+    res.status(400).send('Gambar tidak dapat diproses. Pastikan file yang diunggah adalah gambar yang valid dan formatnya didukung.');
   }
 });
 
